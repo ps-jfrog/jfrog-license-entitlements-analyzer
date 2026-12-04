@@ -439,4 +439,77 @@ assert(!/Load Balancer/.test(mtlsDrawio), "mTLS draw.io export must not include 
 assertRightAngledOnly(mtlsSvg, "mtls saas dual-jpd");
 window.document.querySelector('input[name="privateAccess"][value="standard"]').checked = true;
 
+// CI/CD flows overlay is now a user-controlled checkbox (showCiCdFlows), not auto-derived
+// from edge/hybrid — unchecking it must hide the publish/pull/unsupported-CI-deploy arrows.
+$("regionList").innerHTML = "";
+window.document.querySelector('input[name="deployModel"][value="hybrid"]').checked = true;
+$("showCiCdFlows").checked = false;
+window.addRegionRow({ iaas: "gcp", siteKind: "saas", region: "us-east1", primary: 1 });
+window.addRegionRow({ iaas: "onprem", siteKind: "selfmanaged", region: "Edge POP", edge: 1 });
+$("btnAnalyze").click();
+const ciCdOffSvg = window.__lastDiagramSvg || "";
+assert(!/deploy · promote · OSS resolve/.test(ciCdOffSvg), "CI/CD flows checkbox off: publish overlay label should be hidden");
+assert(!/pull releases · read-only/.test(ciCdOffSvg), "CI/CD flows checkbox off: pull overlay label should be hidden");
+assert(!/CI deploy ✗/.test(ciCdOffSvg), "CI/CD flows checkbox off: unsupported CI-deploy label should be hidden");
+$("showCiCdFlows").checked = true;
+$("btnAnalyze").click();
+assert(/CI deploy ✗/.test(window.__lastDiagramSvg || ""), "CI/CD flows checkbox back on: overlay should reappear");
+
+// Load Balancer is optional. SaaS/hybrid: unchecking it drops the LB node from the access
+// chain — DNS Resolver Endpoint then feeds Private Endpoint / public routing directly
+// (mirrors the mTLS "no LB" pattern, just independent of mTLS mode).
+$("regionList").innerHTML = "";
+window.document.querySelector('input[name="deployModel"][value="saas"]').checked = true;
+$("showLoadBalancer").checked = false;
+window.addRegionRow({ iaas: "aws", siteKind: "saas", region: "us-east-1", primary: 1 });
+window.addRegionRow({ iaas: "aws", siteKind: "saas", region: "us-west-2", additional: 1 });
+$("btnAnalyze").click();
+const noLbSvg = window.__lastDiagramSvg || "";
+const noLbDrawio = window.__lastDiagramDrawio || "";
+assert(!/Load Balancer/.test(noLbSvg), "Load Balancer checkbox off (SaaS): SVG must not show a Load Balancer box");
+assert(!/Load Balancer/.test(noLbDrawio), "Load Balancer checkbox off (SaaS): draw.io must not show a Load Balancer box");
+assert(/DNS Resolver Endpoint/.test(noLbSvg), "Load Balancer checkbox off (SaaS): DNS Resolver Endpoint still present");
+assert(/Private Endpoint/.test(noLbSvg) && /JFrog-side DNS routing/.test(noLbSvg),
+  "Load Balancer checkbox off (SaaS): Private Endpoint and public routing box still present");
+assert(!/sourcePoint|targetPoint/.test(noLbDrawio), "Load Balancer checkbox off (SaaS): no bare point edges in draw.io");
+assertRightAngledOnly(noLbSvg, "saas no-LB");
+{
+  const noLbShapeIds = [...noLbDrawio.matchAll(/<mxCell id="([^"]+)"[^>]* vertex="1"/g)].map((m) => m[1]);
+  const noLbEdges = [...noLbDrawio.matchAll(/edge="1" parent="1" source="([^"]+)" target="([^"]+)"/g)];
+  assert(noLbEdges.every(([, s, t]) => noLbShapeIds.includes(s) && noLbShapeIds.includes(t)),
+    "Load Balancer checkbox off (SaaS): every draw.io edge must point at a real shape");
+  const noLbEdgeStyles = [...noLbDrawio.matchAll(/<mxCell id="s\d+" value="[^"]*" style="([^"]*)" edge="1"/g)].map((m) => m[1]);
+  assert(noLbEdgeStyles.every((s) => s.includes("edgeStyle=orthogonalEdgeStyle")),
+    "Load Balancer checkbox off (SaaS): every draw.io edge must stay orthogonal");
+}
+
+// Self Managed: unchecking Load Balancer drops both the Global LB and the per-site
+// Regional LB tier — VPN'd and cloud-native clients fan straight to each JPD/JPS instead.
+$("regionList").innerHTML = "";
+window.document.querySelector('input[name="deployModel"][value="selfmanaged"]').checked = true;
+window.addRegionRow({ iaas: "aws", siteKind: "selfmanaged", region: "us-east-1", primary: 2 });
+window.addRegionRow({ iaas: "azure", siteKind: "selfmanaged", region: "westeurope", additional: 1 });
+$("btnAnalyze").click();
+const smNoLbSvg = window.__lastDiagramSvg || "";
+const smNoLbDrawio = window.__lastDiagramDrawio || "";
+assert(!/Global Load Balancer/.test(smNoLbSvg), "Load Balancer checkbox off (Self Managed): no Global Load Balancer box");
+assert(!/Primary LB \d/.test(smNoLbSvg) && !/Additional LB \d/.test(smNoLbSvg),
+  "Load Balancer checkbox off (Self Managed): no per-site Regional LB boxes");
+assert(/Datacenter clients/.test(smNoLbSvg) && /Cloud clients/.test(smNoLbSvg) && /Cloud ↔ Private DC VPN/.test(smNoLbSvg),
+  "Load Balancer checkbox off (Self Managed): client/VPN boxes still present");
+assert(!/sourcePoint|targetPoint/.test(smNoLbDrawio), "Load Balancer checkbox off (Self Managed): no bare point edges in draw.io");
+assertRightAngledOnly(smNoLbSvg, "self-managed no-LB");
+{
+  const smNoLbShapeIds = [...smNoLbDrawio.matchAll(/<mxCell id="([^"]+)"[^>]* vertex="1"/g)].map((m) => m[1]);
+  const smNoLbEdges = [...smNoLbDrawio.matchAll(/edge="1" parent="1" source="([^"]+)" target="([^"]+)"/g)];
+  assert(smNoLbEdges.length > 0, "Load Balancer checkbox off (Self Managed): has edges");
+  assert(smNoLbEdges.every(([, s, t]) => smNoLbShapeIds.includes(s) && smNoLbShapeIds.includes(t)),
+    "Load Balancer checkbox off (Self Managed): every draw.io edge must point at a real shape");
+  // VPN and Cloud clients must each reach every writable site directly (no LB box between them).
+  const toSiteNodes = smNoLbEdges.filter(([, , t]) => /^n\d+$/.test(t));
+  assert(toSiteNodes.some(([, s]) => s === "acvpn"), "Load Balancer checkbox off (Self Managed): VPN should fan directly to JPD/JPS");
+  assert(toSiteNodes.some(([, s]) => s === "ac2"), "Load Balancer checkbox off (Self Managed): Cloud clients should fan directly to JPD/JPS");
+}
+$("showLoadBalancer").checked = true;
+
 console.log("UI smoke tests passed.");

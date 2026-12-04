@@ -563,6 +563,8 @@ function collectInputs() {
   const iaas = document.querySelector('input[name="iaas"]:checked')?.value || "aws";
   const edgeOps = document.querySelector('input[name="edgeOps"]:checked')?.value || "selfmanaged";
   const privateAccess = document.querySelector('input[name="privateAccess"]:checked')?.value || "standard";
+  const showCiCdFlows = $("showCiCdFlows") ? $("showCiCdFlows").checked : true;
+  const showLoadBalancer = $("showLoadBalancer") ? $("showLoadBalancer").checked : true;
   const quantity = parseNum($("platformQty"), 1);
   const saasPlatformQty = parseNum($("saasPlatformQty"), Math.max(1, quantity));
   const selfManagedPlatformQty = parseNum($("selfManagedPlatformQty"), 1);
@@ -593,6 +595,8 @@ function collectInputs() {
     iaas,
     edgeOps,
     privateAccess,
+    showCiCdFlows,
+    showLoadBalancer,
     quantity: deployModel === "hybrid" ? saasPlatformQty : quantity,
     saasPlatformQty: deployModel === "hybrid" ? saasPlatformQty : (deployModel === "saas" ? quantity : 0),
     selfManagedPlatformQty: deployModel === "hybrid" ? selfManagedPlatformQty : (deployModel === "selfmanaged" ? quantity : 0),
@@ -1055,7 +1059,8 @@ function buildDiagramModel(input, ctx) {
   const smWritableSites = [...primaries, ...additionals].filter(
     (s) => (s.siteKind || (s.iaas === "onprem" ? "selfmanaged" : "saas")) === "selfmanaged",
   );
-  const showTrafficSemantics = edgeNodes.length > 0 || input.deployModel === "hybrid";
+  // User-controlled now (CI/CD flows checkbox) rather than auto-derived from edge/hybrid.
+  const showTrafficSemantics = !!input.showCiCdFlows;
   const showShCacheTier = input.deployModel === "hybrid" && hasSaasSide && hasSelfManagedSide && smWritableSites.length > 0;
   const trafficPatterns = buildTrafficPatternBullets({
     deployModel: input.deployModel,
@@ -1098,6 +1103,7 @@ function buildDiagramModel(input, ctx) {
     connectivityMeta,
     authNote: authNoteWithMtls,
     mtlsMode,
+    showLoadBalancer: input.showLoadBalancer !== false,
     monitoringNote,
     showTrafficSemantics,
     showShCacheTier,
@@ -1601,6 +1607,12 @@ function architectureLayout(model) {
   // self-managed deployment has neither, so it gets a plain customer-owned access band
   // instead of the SaaS Private Endpoint / JFrog-side routing bands below.
   const hasSaasSide = !!model.hasSaasSide;
+  // Load Balancer is optional (user-controlled). On the SaaS/hybrid access chain, mTLS
+  // already implies no LB on the Private Endpoint path — the toggle only matters when not
+  // in mTLS mode. On the self-managed side it drops both the Global and per-site Regional
+  // LB tiers; clients then fan out straight to each JPD/JPS's own Router instead.
+  const showLoadBalancerInput = model.showLoadBalancer !== false;
+  const includeLb = hasSaasSide ? (!mtlsMode && showLoadBalancerInput) : showLoadBalancerInput;
 
   const deployLabel = model.deployModel === "saas"
     ? "Fully Managed"
@@ -1656,7 +1668,11 @@ function architectureLayout(model) {
   const accessChainLabels = hasSaasSide
     ? mtlsMode
       ? ["", "custom.internal.domain", "custom.internal.domain", "A record → PE IP"]
-      : ["", "*.pe.jfrog.io", "[server].pe.jfrog.io", "[server].pe.jfrog.io"]
+      : (includeLb
+        ? ["", "*.pe.jfrog.io", "[server].pe.jfrog.io", "[server].pe.jfrog.io"]
+        // No LB hop: DNS Resolver Endpoint is the last access node and feeds Private
+        // Endpoint / public routing directly (see peIngressNode / lbNode fallback below).
+        : ["", "*.pe.jfrog.io", "[server].pe.jfrog.io"])
     : ["", "customer domain"];
   const publicRouteLabel = "public: [server].jfrog.io";
   const privatePeLabel = mtlsMode
@@ -1711,7 +1727,10 @@ function architectureLayout(model) {
         // resolver endpoint in the VPC/VNet, which then resolves them against the private zone.
         // Cloud-native clients (already inside the VPC/VNet) skip this hop entirely.
         { title: "DNS Resolver Endpoint", sub: cloudMeta.resolverInboundShort, iconKind: "dns" },
-        { title: "Load Balancer", sub: cloudMeta.lb, iconKind: "lb" },
+        // Load Balancer is optional — when off, the chain ends at DNS Resolver Endpoint,
+        // which then feeds Private Endpoint / public routing directly (lbNode/peIngressNode
+        // below fall back to the last access node whenever no lb-iconKind node exists).
+        ...(includeLb ? [{ title: "Load Balancer", sub: cloudMeta.lb, iconKind: "lb" }] : []),
       ]
     : null;
   // Self-managed's access row is a 2×2 grid — Datacenter clients over Cloud clients on the
@@ -1746,7 +1765,7 @@ function architectureLayout(model) {
   // commonly run one per site/region, not a single shared one) — sized to fit that many
   // boxes side by side in the same band the SaaS side uses for Private Endpoint + JFrog-side
   // DNS routing, each with its own short direct drop into its own JPD/JPS below.
-  const smLbCount = primaries.length + additionals.length;
+  const smLbCount = (!hasSaasSide && includeLb) ? primaries.length + additionals.length : 0;
   const smLbBoxW = 150;
   const smLbGapX = 14;
   const smLbRowW = smLbCount ? smLbCount * smLbBoxW + (smLbCount - 1) * smLbGapX : 0;
@@ -1997,25 +2016,38 @@ function architectureLayout(model) {
       id: "ac2", x: col1X, y: row2Y, w: accessBoxW, h: accessBoxH,
       title: smClientDefs[1].title, sub: smClientDefs[1].sub, iconKind: null,
     };
-    const globalLbNode = {
-      id: "acgloballb", x: col2X, y: row2Y, w: accessBoxW, h: accessBoxH,
-      title: "Global Load Balancer", sub: "GTM / DNS-based — routes to the right Regional LB", iconKind: "lb",
-    };
-    accessNodes = [datacenterClientNode, vpnNode, cloudClientNode, globalLbNode];
-    accessConnectors = [
-      {
-        x1: datacenterClientNode.x + datacenterClientNode.w, y1: datacenterClientNode.y + datacenterClientNode.h / 2,
-        x2: vpnNode.x, y2: vpnNode.y + vpnNode.h / 2, fromId: datacenterClientNode.id, toId: vpnNode.id, label: "", dir: "h",
-      },
-      {
-        x1: vpnNode.x + vpnNode.w / 2, y1: vpnNode.y + vpnNode.h,
-        x2: globalLbNode.x + globalLbNode.w / 2, y2: globalLbNode.y, fromId: vpnNode.id, toId: globalLbNode.id, label: "", dir: "v",
-      },
-      {
-        x1: cloudClientNode.x + cloudClientNode.w, y1: cloudClientNode.y + cloudClientNode.h / 2,
-        x2: globalLbNode.x, y2: globalLbNode.y + globalLbNode.h / 2, fromId: cloudClientNode.id, toId: globalLbNode.id, label: "", dir: "h",
-      },
-    ];
+    if (includeLb) {
+      const globalLbNode = {
+        id: "acgloballb", x: col2X, y: row2Y, w: accessBoxW, h: accessBoxH,
+        title: "Global Load Balancer", sub: "GTM / DNS-based — routes to the right Regional LB", iconKind: "lb",
+      };
+      accessNodes = [datacenterClientNode, vpnNode, cloudClientNode, globalLbNode];
+      accessConnectors = [
+        {
+          x1: datacenterClientNode.x + datacenterClientNode.w, y1: datacenterClientNode.y + datacenterClientNode.h / 2,
+          x2: vpnNode.x, y2: vpnNode.y + vpnNode.h / 2, fromId: datacenterClientNode.id, toId: vpnNode.id, label: "", dir: "h",
+        },
+        {
+          x1: vpnNode.x + vpnNode.w / 2, y1: vpnNode.y + vpnNode.h,
+          x2: globalLbNode.x + globalLbNode.w / 2, y2: globalLbNode.y, fromId: vpnNode.id, toId: globalLbNode.id, label: "", dir: "v",
+        },
+        {
+          x1: cloudClientNode.x + cloudClientNode.w, y1: cloudClientNode.y + cloudClientNode.h / 2,
+          x2: globalLbNode.x, y2: globalLbNode.y + globalLbNode.h / 2, fromId: cloudClientNode.id, toId: globalLbNode.id, label: "", dir: "h",
+        },
+      ];
+    } else {
+      // No customer Load Balancer: the Global LB / Regional LB tier is dropped entirely.
+      // VPN and Cloud clients fan straight to each JPD/JPS's own Router instead — see
+      // smDirectFan below, built from these same two node ids.
+      accessNodes = [datacenterClientNode, vpnNode, cloudClientNode];
+      accessConnectors = [
+        {
+          x1: datacenterClientNode.x + datacenterClientNode.w, y1: datacenterClientNode.y + datacenterClientNode.h / 2,
+          x2: vpnNode.x, y2: vpnNode.y + vpnNode.h / 2, fromId: datacenterClientNode.id, toId: vpnNode.id, label: "", dir: "h",
+        },
+      ];
+    }
   }
   const access = {
     labelY: bandStartY + 14,
@@ -2069,7 +2101,32 @@ function architectureLayout(model) {
   // direct drop straight down into its own JPD/JPS — no shared bus, no JFrog-operated
   // router in between (per JFrog's docs, MyJFrog DNS Routing excludes self-hosted JPDs).
   let smLbFan = null;
+  // No customer Load Balancer: VPN'd and cloud-native clients fan straight to each JPD/
+  // JPS's own Router instead of through a Global/Regional LB tier — same pattern as
+  // route.primaryTargets/peFan above (direct per-site drop), just sourced from the two
+  // client-band nodes instead of a routing box.
+  let smDirectFan = null;
   if (!hasSaasSide) {
+    const lbTargets = [...anchors.primary, ...anchors.additional];
+    if (!includeLb) {
+      const vpnNode = accessNodes.find((n) => n.id === "acvpn");
+      const cloudClientNode = accessNodes.find((n) => n.id === "ac2");
+      smDirectFan = {
+        labelY: routeBandY + 12,
+        vpnX: vpnNode.x + vpnNode.w / 2,
+        vpnFromY: vpnNode.y + vpnNode.h,
+        vpnId: vpnNode.id,
+        cloudFromX: cloudClientNode.x + cloudClientNode.w,
+        cloudY: cloudClientNode.y + cloudClientNode.h / 2,
+        cloudId: cloudClientNode.id,
+        busY: routeBoxY - smBusRowH / 2,
+        targets: lbTargets.map((t) => ({ x: centerX(t), y: t.y, id: t.id })),
+        caption: "No customer Load Balancer: VPN'd and cloud-native clients connect straight to each JPD/JPS's own Router.",
+        captionY: routeBoxBottom + 14,
+      };
+    }
+  }
+  if (!hasSaasSide && includeLb) {
     const lbTargets = [...anchors.primary, ...anchors.additional];
     const typeSeen = { primary: 0, additional: 0 };
     // Each box's own width grows to fit its title/sub (provider LB names + region can run
@@ -2347,15 +2404,17 @@ function architectureLayout(model) {
     route,
     peFan,
     smLbFan,
+    smDirectFan,
     trafficSemantics,
     shCacheTier,
     showTrafficSemantics,
     showShCacheTier,
     hasSaasSide,
     mtlsMode,
+    includeLb,
     routeBandLabel: hasSaasSide
       ? (mtlsMode ? "PRIVATE ENDPOINT · JFROG-SIDE ROUTING (mTLS path)" : "PRIVATE ENDPOINT · JFROG-SIDE ROUTING")
-      : "REGIONAL LOAD BALANCERS (CUSTOMER-MANAGED)",
+      : (includeLb ? "REGIONAL LOAD BALANCERS (CUSTOMER-MANAGED)" : "DIRECT TO ROUTER (NO CUSTOMER LOAD BALANCER)"),
     titleText,
     productText,
     footerLeft,
@@ -2550,6 +2609,22 @@ function buildArchitectureSvg(model) {
       connectors.push(`<path d="M ${cx} ${lb.y + lb.h} L ${cx} ${lbElbowY} L ${lb.targetX} ${lbElbowY} L ${lb.targetX} ${lb.targetY}" fill="none" ${lbDrop}/>`);
     });
     background.push(T(pad, lbFan.captionY, lbFan.caption, { fill: C.muted, size: 10 }));
+  }
+
+  // No customer Load Balancer: VPN'd and cloud-native clients join a shared bus that fans
+  // straight down into each JPD/JPS — no Global/Regional LB boxes in between.
+  const directFan = layout.smDirectFan;
+  if (directFan) {
+    const netLine = `class="jfd-flow jfd-flow-net" stroke="${C.net}" stroke-width="1.4"`;
+    const dropFlow = `class="jfd-flow jfd-flow-route" stroke="${C.route}" stroke-width="1.6" marker-end="url(#geo-route)"`;
+    connectors.push(`<line x1="${directFan.vpnX}" y1="${directFan.vpnFromY}" x2="${directFan.vpnX}" y2="${directFan.busY}" ${netLine}/>`);
+    connectors.push(`<path d="M ${directFan.cloudFromX} ${directFan.cloudY} L ${directFan.vpnX} ${directFan.cloudY} L ${directFan.vpnX} ${directFan.busY}" fill="none" ${netLine}/>`);
+    const fanXs = directFan.targets.map((t) => t.x);
+    connectors.push(`<line x1="${Math.min(directFan.vpnX, ...fanXs)}" y1="${directFan.busY}" x2="${Math.max(directFan.vpnX, ...fanXs)}" y2="${directFan.busY}" ${netLine}/>`);
+    directFan.targets.forEach((t) => {
+      connectors.push(`<line x1="${t.x}" y1="${directFan.busY}" x2="${t.x}" y2="${t.y}" ${dropFlow}/>`);
+    });
+    background.push(T(pad, directFan.captionY, directFan.caption, { fill: C.muted, size: 10 }));
   }
 
   // Geography columns: west is always left, unknown/central is middle, east is right.
@@ -2837,6 +2912,20 @@ function buildArchitectureDrawio(model) {
     cells.push(label(lbFan.caption, `align=left;verticalAlign=middle;fontSize=10;fontColor=${C.muted};`, layout.pad, lbFan.captionY - 12, layout.W - layout.pad * 2, 18));
   }
 
+  // No customer Load Balancer: VPN and Cloud clients each get a direct edge to every
+  // primary/additional target — deferred like the other fan-outs above, since these run
+  // down into the (opaque) lane containers drawn next.
+  const directFan = layout.smDirectFan;
+  if (directFan) {
+    const vpnDropStyle = `edgeStyle=orthogonalEdgeStyle;html=1;endArrow=blockThin;endFill=1;strokeColor=${C.net};strokeWidth=1.4;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;`;
+    const cloudDropStyle = `edgeStyle=orthogonalEdgeStyle;html=1;endArrow=blockThin;endFill=1;strokeColor=${C.net};strokeWidth=1.4;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;`;
+    directFan.targets.forEach((t) => {
+      deferredFanoutEdges.push(connect("", vpnDropStyle, directFan.vpnId, t.id));
+      deferredFanoutEdges.push(connect("", cloudDropStyle, directFan.cloudId, t.id));
+    });
+    cells.push(label(directFan.caption, `align=left;verticalAlign=middle;fontSize=10;fontColor=${C.muted};`, layout.pad, directFan.captionY - 12, layout.W - layout.pad * 2, 18));
+  }
+
   layout.lanes.forEach((lane) => {
     cells.push(vertex(
       nextId(),
@@ -2926,9 +3015,11 @@ function buildArchitectureDrawio(model) {
     [layout.hasSaasSide
       ? (layout.mtlsMode
         ? "Client / network access (VPN · DNS · Private DNS · PE pass-through · TLS+mTLS on JFrog)"
-        : "Client / network access (DNS, LB, Private Endpoint)")
+        : `Client / network access (DNS${layout.includeLb ? ", LB" : ""}, Private Endpoint)`)
       : "Client / network access (Datacenter + Cloud clients)", C.net, C.netFill],
-    [layout.hasSaasSide ? "JFrog-side DNS routing" : "Regional Load Balancers (customer-managed)", C.route, C.routeFill],
+    [layout.hasSaasSide
+      ? "JFrog-side DNS routing"
+      : (layout.includeLb ? "Regional Load Balancers (customer-managed)" : "Direct to Router (no customer LB)"), C.route, C.routeFill],
   ];
   if (layout.showTrafficSemantics) {
     legend.push(["CI publish / build resolve (writable JPD/JPS)", C.accent, C.primaryFill]);
@@ -3603,6 +3694,8 @@ function resetForm() {
   if (edgeSelf) edgeSelf.checked = true;
   const privateStandard = document.querySelector('input[name="privateAccess"][value="standard"]');
   if (privateStandard) privateStandard.checked = true;
+  if ($("showCiCdFlows")) $("showCiCdFlows").checked = true;
+  if ($("showLoadBalancer")) $("showLoadBalancer").checked = true;
   $("platformQty").value = "1";
   $("saasUnits").value = "0";
   $("saasUnitSizeGB").value = "1000";

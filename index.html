@@ -115,6 +115,15 @@
       <span class="hint">mTLS is a Platform feature (Artifactory / Xray / Access) — not MyJFrog. When selected, the architecture diagram drops the load-balancer hop, routes via a customer private DNS zone to Private Endpoint pass-through, and shows TLS + client-cert verification terminating on JFrog SaaS. Tokens / SAML / OIDC still apply.</span>
     </div>
 
+    <div class="field" id="diagramOptionsField">
+      <label>Diagram options</label>
+      <div class="radio-group">
+        <label><input type="checkbox" id="showCiCdFlows" checked /> Show CI/CD traffic flows (publish / pull / unsupported paths)</label>
+        <label><input type="checkbox" id="showLoadBalancer" checked /> Show Load Balancer</label>
+      </div>
+      <span class="hint">CI/CD flows overlay publish, pull-only, and unsupported CI→Edge arrows on top of the topology. Unchecking Load Balancer removes it from the diagram — traffic routes straight from the DNS Resolver Endpoint (Fully Managed) or VPN/cloud-native clients (Self Managed) to the Private Endpoint, public JFrog-side routing, or each site's own Router.</span>
+    </div>
+
     <div class="section-label">Additional products (SF names)</div>
     <p class="hint" style="margin-top:-4px;margin-bottom:10px">Check what appears on the order. Labels match Salesforce where known. Qty = SKU quantity (or credits / buckets).</p>
 
